@@ -1,0 +1,67 @@
+# Stage2 低码率训练 (bpp ~0.01)
+# 用途: 在Stage1基础上，用语义信息辅助重建
+# 前置: 需要先训练 stage1_bpp12.yaml
+# 命令: python train.py --config configs/stage2_bpp12.yaml
+
+data:
+  target: dataset.data_module.DataModule
+  params:
+    train_config:
+      target: dataset.lic_dataset.LICDataset
+      params:
+        img_dir_path: ./dataset/train
+        txt_dir_path: ./dataset/train_prompt
+        target_w: 1024
+        max_pics: -1
+    train_loader_config:
+      batch_size: 2
+      num_workers: 8
+      shuffle: true
+    val_config:
+      target: dataset.lic_dataset.LICDataset
+      params:
+        img_dir_path: ./dataset/val
+        txt_dir_path: ./dataset/val_prompt
+        target_w: 1024
+        max_pics: -1
+    val_loader_config:
+      batch_size: 1
+      num_workers: 2
+      shuffle: false
+
+model:
+  config: ./configs/model/rdeic.yaml
+  resume: ./logs/stage1_bpp12/checkpoints/last.ckpt
+  params:
+    val_eval_metrics: true
+    is_refine: true
+    fixed_step: 5
+    l_guide_weight: 1.0
+    l_bpp_weight: 12
+    vae_blend_enabled: false
+    train_blend_net: false
+    extend_k_pix: 0
+    train_pfo_iters: 3  # PFO 多步优化：3-5次迭代（低码率建议启用）
+
+lightning:
+  seed: 231
+  trainer:
+    accelerator: gpu
+    devices: [0]
+    precision: 16-mixed
+    default_root_dir: ./logs/stage2_bpp12
+    max_epochs: 100
+    check_val_every_n_epoch: 4
+    log_every_n_steps: 200
+    accumulate_grad_batches: 1
+  callbacks:
+    - target: model.callbacks.ModelCheckpoint
+      params:
+         monitor: "val/psnr"
+         mode: "max"
+         save_top_k: 5
+         save_last: true
+         auto_insert_metric_name: false
+         filename: "ep{epoch:03d}-psnr{val_psnr:.3f}"
+         every_n_epochs: 1
+

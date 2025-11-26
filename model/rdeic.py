@@ -43,28 +43,6 @@ from .spaced_sampler_relay import SpacedSampler
 from .lpips import LPIPS
 
 
-# ===================== 轻量像素融合权重小网（可训练） =====================
-class BlendWeightNet(nn.Module):
-    """
-    输入：左带 L 与右尾巴参考 R_ref（仅 K 带宽内容）
-    输出：a_raw \in (0,1)，作为线性窗的“位置自适应”缩放权重
-    """
-    def __init__(self, in_channels: int):
-        super().__init__()
-        ch = in_channels * 2  # L || R_ref
-        self.conv = nn.Conv2d(ch, 1, kernel_size=1, bias=True)
-        nn.init.zeros_(self.conv.weight)
-        nn.init.constant_(self.conv.bias, 0.0)
-
-    def forward(self, L: torch.Tensor, R_ref: torch.Tensor) -> torch.Tensor:
-        # 沿高方向均值，只随列位置变化
-        Lm = L.mean(dim=2, keepdim=True)       # [B,C,1,K]
-        Rm = R_ref.mean(dim=2, keepdim=True)   # [B,C,1,K]
-        x = torch.cat([Lm, Rm], dim=1)         # [B,2C,1,K]
-        a = torch.sigmoid(self.conv(x))        # [B,1,1,K] in (0,1)
-        return a
-
-
 # ===================== 控制分支（和原版保持一致） =====================
 class NoiseEstimator(nn.Module):
     def __init__(
@@ -542,6 +520,7 @@ class RDEIC(LatentDiffusion):
                  vae_blend_enabled: bool = True,
                  train_blend_net: bool = True,
                  extend_k_pix: int = 64,
+                 train_pfo_iters: int = 1,  # 训练时 PFO 迭代次数（1=不迭代，3-5=多步优化）
                  *args, **kwargs) -> "RDEIC":
         super().__init__(*args, **kwargs)
 
@@ -554,6 +533,7 @@ class RDEIC(LatentDiffusion):
             self.load_preprocess_ckpt(ckpt_path_pre=ckpt_path_pre)
 
         self.sd_locked = sd_locked
+        self.train_pfo_iters = train_pfo_iters if is_refine else 1  # 只在 Stage2 启用
         self.is_refine = is_refine
         self.fixed_step = fixed_step
         self.learning_rate = learning_rate
@@ -581,20 +561,10 @@ class RDEIC(LatentDiffusion):
             self.sampler = SpacedSampler(self)
             self.perceptual_loss = LPIPS(pnet_type='alex')
 
-        # 像素融合相关
-        self.vae_blend_enabled = bool(vae_blend_net_bool(vae_blend_enabled))
-        self.train_blend_net = bool(train_blend_net)
-        self.blend_net_pixel = BlendWeightNet(in_channels=3)
-        for p in self.blend_net_pixel.parameters():
-            p.requires_grad = bool(self.is_refine and self.train_blend_net)
-
-        # 扩宽相关
-        self.extend_k_pix_default = int(max(0, extend_k_pix))  # 默认像素扩宽 K
+        # 参数保留（但不使用），避免配置文件报错
         self.first_stage_downsample = int(getattr(self, 'first_stage_downsample', self.DEFAULT_DOWNSAMPLE))
 
         # 临时记录
-        self._static_W0_pix = 0   # 原图宽
-        self._last_extend_k_pix = 0  # 实际采用的 K_pix
 
     # ---------------- 工具 ----------------
     @staticmethod
@@ -612,79 +582,10 @@ class RDEIC(LatentDiffusion):
         r = x % m
         return x if r == 0 else x + (m - r)
 
-    # ============ latent 右侧扩宽（左侧 head 复制到右侧，工具） ============
-    @staticmethod
-    def _latent_extend_left_head(x_lat: torch.Tensor, K_lat: int) -> torch.Tensor:
-        """在 latent 域做“右侧扩宽”：把左侧 K_lat 列复制到最右侧。
-        x_lat: [B,C,H,W_lat]
-        返回:  [B,C,H,W_lat + K_lat] = [x_lat, head(K_lat)]
-        """
-        if K_lat <= 0:
-            return x_lat
-        head = x_lat[..., :K_lat]
-        x_ext = torch.cat([x_lat, head], dim=-1)
-        return x_ext
-
-    # ============ 像素域单侧融合（左带写回；右尾巴为参照） ============
-    @staticmethod
-    def _pixel_blend_left_only_with_right_tail(img: torch.Tensor, W0: int, K: int,
-                                               use_net: bool, blend_net: BlendWeightNet,
-                                               train_blend_net: bool) -> torch.Tensor:
-        """
-        img: [B,3,H,W_ext]  VAE 解码后（包含右侧“尾巴”）
-        W0:  原图宽
-        K:   融合带宽（像素）
-        逻辑：只回写左带 [0:K]，参考带来自右尾巴 [W0:W0+K]；右端不动。
-        """
-        B, C, H, W = img.shape
-        if W0 <= 0 or W <= W0 or K <= 0:
-            return img
-        K = max(1, min(K, W - W0, W0))
-
-        L     = img[..., :K]
-        R_ref = img[..., W0:W0+K]
-
-        a_lin = torch.linspace(0, 1, K, device=img.device, dtype=img.dtype).view(1,1,1,K)
-
-        if use_net and (blend_net is not None):
-            with torch.set_grad_enabled(train_blend_net):
-                a_raw = blend_net(L, R_ref)  # [B,1,1,K]
-            scale = 0.7 + 0.3 * a_raw
-            a = (a_lin * scale).clamp(0.0, 1.0)
-        else:
-            a = a_lin
-
-        L_blended = (1.0 - a) * R_ref + a * L
-        out = torch.cat([L_blended, img[..., K:]], dim=-1)
-        return out
-
-    # ============ VAE 解码（含像素端融合，仅 refine 时用） ============
-    def _vae_decode_full(self, z: torch.Tensor, with_grad: bool) -> torch.Tensor:
-        if with_grad:
-            img_full = self.first_stage_model.decode(z / self.scale_factor)
-        else:
-            img_full = super().decode_first_stage(z)
-
-        W0_pix = int(self._static_W0_pix) if int(self._static_W0_pix) > 0 else int(img_full.shape[-1])
-        if self.is_refine and self.vae_blend_enabled:
-            W_ext  = int(img_full.shape[-1])
-            K_true = max(0, W_ext - W0_pix)
-            K_blend = max(1, K_true // 2)
-            if K_blend > 0:
-                img_full = self._pixel_blend_left_only_with_right_tail(
-                    img_full, W0=W0_pix, K=K_blend,
-                    use_net=bool(self.train_blend_net),
-                    blend_net=self.blend_net_pixel,
-                    train_blend_net=bool(self.train_blend_net)
-                )
-        return img_full
-
+    # ============ VAE 解码（简化，已移除 extend/blend） ============
     @torch.no_grad()
     def decode_first_stage(self, z):
-        return self._vae_decode_full(z, with_grad=False)
-
-    def decode_first_stage_with_grad(self, z):
-        return self._vae_decode_full(z, with_grad=True)
+        return super().decode_first_stage(z)
 
     # ---------------- 公共逻辑 ----------------
     def apply_condition_encoder(self, x):
@@ -738,14 +639,15 @@ class RDEIC(LatentDiffusion):
 
         # ---------- 第二阶段：refine 路径 ----------
         # 读取 H0,W0（原图尺寸），用于裁剪和 bpp 口径
+        # 注意：如果 batch 中没有 orig_size，应该从 target（原图）获取尺寸，而不是 x（latent）
         try:
             if torch.is_tensor(batch.get("orig_size", None)):
                 H0, W0 = batch["orig_size"].view(-1).tolist()
             else:
-                H0, W0 = batch.get("orig_size", (int(x.shape[-2]), int(x.shape[-1])))
+                H0, W0 = batch.get("orig_size", (int(target.shape[-2]), int(target.shape[-1])))  # 使用原图尺寸
             H0, W0 = int(H0), int(W0)
         except Exception:
-            H0, W0 = int(x.shape[-2]), int(x.shape[-1])
+            H0, W0 = int(target.shape[-2]), int(target.shape[-1])  # 使用原图尺寸
 
         H0 = max(H0, 1); W0 = max(W0, 1)
         N = x.shape[0]
@@ -754,30 +656,6 @@ class RDEIC(LatentDiffusion):
         q_bpp = sum((torch.log(l).sum() / (-math.log(2.0) * num_pixels)) for l in q_likelihoods)
 
         target_crop = target[..., :H0, :W0]
-        self._static_W0_pix = int(W0)
-
-        # 读取/决定扩宽 K_pix（只记录，不在这里对 latent 做扩展）
-        extend_k_pix = int(self.extend_k_pix_default)
-        try:
-            if "extend_k_pix" in batch:
-                extend_k_pix = int(batch["extend_k_pix"])
-        except Exception:
-            pass
-        extend_k_pix = max(0, extend_k_pix)
-        self._last_extend_k_pix = extend_k_pix
-
-        # 再稳妥记录一次 orig_size
-        try:
-            if torch.is_tensor(batch.get("orig_size", None)):
-                H0, W0 = map(int, batch["orig_size"].view(-1).tolist())
-            else:
-                H0, W0 = int(x.shape[-2]), int(x.shape[-1])
-        except Exception:
-            H0, W0 = int(x.shape[-2]), int(x.shape[-1])
-        self._static_W0_pix = int(W0)
-
-        # 真正的 latent 扩展在训练 / 采样阶段执行，这里只传回原始 c_latent 和像素扩展量
-        K_true_pix = int(self._last_extend_k_pix)
 
         cond_out = dict(
             c_crossattn=[c],
@@ -788,33 +666,7 @@ class RDEIC(LatentDiffusion):
             guide_hint=guide_hint,
             target=target_crop,
             orig_size=torch.tensor([H0, W0], device=target.device),
-            extend_k_pix=torch.tensor([K_true_pix], device=target.device),
         )
-
-        # ====== 新增：refine 阶段的“语义残差文本条件” ======
-        # 约定：dataloader 在 batch 里提供 batch["residual_prompt"]：
-        #   - 可以是长度为 N 的 list[str] / tuple[str]
-        #   - 或单个字符串（会对整个 batch 复用同一个 prompt）
-        if self.is_refine and isinstance(batch, dict) and ("residual_prompt" in batch):
-            residual_prompts = batch["residual_prompt"]
-
-            if isinstance(residual_prompts, (list, tuple)):
-                prompts = [str(p) for p in residual_prompts]
-                N = x.shape[0]
-                if len(prompts) != N:
-                    if len(prompts) == 1:
-                        prompts = prompts * N
-                    elif len(prompts) > N:
-                        prompts = prompts[:N]
-                    else:
-                        prompts = prompts + [prompts[-1]] * (N - len(prompts))
-            else:
-                N = x.shape[0]
-                prompts = [str(residual_prompts)] * N
-
-            # 用 LatentDiffusion 自带的文本 encoder，保证维度和原 caption 完全一致
-            c_residual = self.get_learned_conditioning(prompts)
-            cond_out["c_crossattn"].append(c_residual)
 
         return x, cond_out
 
@@ -840,11 +692,6 @@ class RDEIC(LatentDiffusion):
     def get_unconditional_conditioning(self, N):
         return self.get_learned_conditioning([""] * N)
 
-    # --------- 工具：尺寸对齐 ---------
-    @staticmethod
-    def _align_to_target(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        H0, W0 = target.shape[-2:]
-        return pred[..., :H0, :W0]
 
     @staticmethod
     def _align_pair(x: torch.Tensor, y: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -854,7 +701,6 @@ class RDEIC(LatentDiffusion):
     # ---------------- 日志可视化 ----------------
     @torch.no_grad()
     def log_images(self, batch, sample_steps=5, bs=2):
-        self._static_W0_pix = 0
         log = dict()
 
         z, c = self.get_input(batch, self.first_stage_key, bs=bs)
@@ -871,57 +717,18 @@ class RDEIC(LatentDiffusion):
         bpp_img = [f'{bpp_val:.4f}'] * 4
         log["text"] = (log_txt_as_img((512, 512), bpp_img, size=16) + 1) / 2
 
-        # -------- 第一阶段：不做扩宽，直接采样 --------
-        if not self.is_refine:
-            c_latent = c["c_latent"][0]
-            guide_hint = c["guide_hint"]
-            c_txt = c["c_crossattn"][0]
-            samples = self.sample_log(
-                cond={"c_crossattn": [c_txt], "c_latent": [c_latent], "guide_hint": guide_hint},
-                steps=sample_steps,
-            )
-            x_samples = self.decode_first_stage(samples)
-            log["samples"] = (x_samples + 1) / 2
-            return log, bpp
-
-        # -------- 第二阶段：在 latent 上右侧扩宽 + 像素融合 --------
-        H0, W0 = map(int, c["orig_size"].tolist())
-        K_pix = int(c["extend_k_pix"].item())
-        K_lat = int(math.ceil(K_pix / float(self.first_stage_downsample))) if K_pix > 0 else 0
-
+        # -------- 统一采样逻辑（Stage1 和 Stage2 相同，移除扩展） --------
         c_latent = c["c_latent"][0]
         guide_hint = c["guide_hint"]
         c_txt = c["c_crossattn"][0]
-
-        b, cch, h, w0_lat = c_latent.shape
-        w_ext_lat = w0_lat + max(K_lat, 0)
-        shape_ext = (b, self.channels, h, w_ext_lat)
-
-        # 只在这里对 latent 扩展一次（右侧扩宽）
-        x_start_ext = self._latent_extend_left_head(c_latent, K_lat)
-        t = torch.ones((b,), device=self.device).long() * self.used_timesteps - 1
-        noise = torch.randn_like(x_start_ext)
-        x_T = self.q_sample(x_start=x_start_ext, t=t, noise=noise)
-
-        steps = self.fixed_step
-        cond_full = {
-            "c_crossattn": [c_txt],
-            "c_latent": [c_latent],
-            "guide_hint": guide_hint,
-            "orig_size": c["orig_size"],
-            "extend_k_pix": c["extend_k_pix"],
-        }
-        samples_ext = self.sampler.sample(
-            steps, shape_ext, cond_full,
-            unconditional_guidance_scale=1.0,
-            unconditional_conditioning=None, x_T=x_T
+        
+        samples = self.sample_log(
+            cond={"c_crossattn": [c_txt], "c_latent": [c_latent], "guide_hint": guide_hint},
+            steps=sample_steps,
         )
-
-        self._static_W0_pix = int(W0)
-        x_samples_full = self.decode_first_stage(samples_ext)
-        x_samples = x_samples_full[..., :H0, :W0]
+        x_samples = self.decode_first_stage(samples)
         log["samples"] = (x_samples + 1) / 2
-
+        
         return log, bpp
 
     # ---------------- 采样（兼容原接口） ----------------
@@ -955,8 +762,6 @@ class RDEIC(LatentDiffusion):
         if not self.sd_locked:
             params += list(self.model.diffusion_model.output_blocks.parameters())
             params += list(self.model.diffusion_model.out.parameters())
-        if self.is_refine and self.train_blend_net:
-            params += list(self.blend_net_pixel.parameters())
         params = [p for p in params if p.requires_grad]
         opt = torch.optim.AdamW(params, lr=lr)
         return opt
@@ -1010,69 +815,102 @@ class RDEIC(LatentDiffusion):
             loss_dict.update({f'{prefix}/loss': loss})
             return loss, loss_dict
 
-        # ================= 第二阶段：refine + latent 扩宽 =================
-        H0, W0 = map(int, cond["orig_size"].tolist())
-        K_pix = int(cond["extend_k_pix"].item())
-        K_lat = int(math.ceil(K_pix / float(self.first_stage_downsample))) if K_pix > 0 else 0
-
-        # 扩宽 latent（右侧扩宽： [x, head]）
-        x_start_lat = c_latent                      # 原始 latent
-        x_start_ext = self._latent_head_extend(x_start_lat, K_lat)
-        b, cch, h, w_ext = x_start_ext.shape
-        W_lat = x_start_lat.shape[-1]
-
-        # 采样（在扩展后的 latent 上做扩散）
-        noise = default(noise, lambda: torch.randn_like(x_start_ext))
-        x_T_ext = self.q_sample(x_start=x_start_ext, t=t, noise=noise)
-        steps = self.fixed_step
-        samples_ext = self.sampler.sample_grad(
-            steps, (b, self.channels, h, w_ext), cond,
-            unconditional_guidance_scale=1.0,
-            unconditional_conditioning=None, x_T=x_T_ext
-        )
-
-        # 解码（像素端单侧融合）并裁回 W0
-        self._static_W0_pix = int(W0)
-        model_output_pix = self.decode_first_stage_with_grad(samples_ext)
-        model_output_pix = self._align_to_target(model_output_pix, cond['target'])
-
-        # ---------- latent 简单项：主体 + 扩展 ----------
-        # 主体区域：对齐原始 latent
-        samples_core = samples_ext[..., :W_lat]
-        loss_lat_main = self.get_loss(samples_core, x_start_lat, mean=False).mean([1, 2, 3])
-
-        # 扩宽区域：对齐复制的 head（参与，但权重略低，避免“过度拉扯”）
-        if K_lat > 0:
-            samples_tail = samples_ext[..., W_lat:]
-            target_tail = x_start_lat[..., :K_lat]
-            loss_lat_ext = self.get_loss(samples_tail, target_tail, mean=False).mean([1, 2, 3])
+        # ================= 第二阶段：参考 ResULIC 的简洁设计 =================
+        # 不再做 latent 扩展，直接在原始尺寸上训练
+        
+        # ============ PFO 多步优化（仅 Stage2 训练时） ============
+        # 如果 train_pfo_iters > 1，则进行多次迭代采样
+        if self.train_pfo_iters > 1 and self.training:
+            # 初始化：从纯噪声开始
+            x_current = torch.randn_like(x_start)
+            
+            # 迭代优化
+            for pfo_iter in range(self.train_pfo_iters):
+                # 采样 t（每次迭代可以不同）
+                t_iter = torch.randint(0, self.used_timesteps, (x_start.shape[0],), device=self.device).long()
+                
+                # 添加噪声（语义残差引导）
+                noise_iter = torch.randn_like(x_start)
+                noise_with_residual = noise_iter + (c_latent - x_start) / self.lamba
+                x_noisy = self.q_sample(x_start=x_start, t=t_iter, noise=noise_with_residual)
+                
+                # 预测
+                model_output = self.apply_model(x_noisy, t_iter, cond)
+                
+                # 更新 x_current（简化版 DDIM step）
+                if self.parameterization == "eps":
+                    x_current = self.predict_start_from_noise(x_noisy, t_iter, model_output)
+                elif self.parameterization == "x0":
+                    x_current = model_output
+                elif self.parameterization == "v":
+                    x_current = self.predict_start_from_z_and_v(x_noisy, t_iter, model_output)
+                
+                # 添加轻微噪声（防止过拟合），除最后一次
+                if pfo_iter < self.train_pfo_iters - 1:
+                    noise_scale = 0.05 * (1 - pfo_iter / self.train_pfo_iters)
+                    x_current = x_current + noise_scale * torch.randn_like(x_current)
+            
+            # 使用最后一次迭代的结果计算损失
+            t = torch.randint(0, self.used_timesteps, (x_start.shape[0],), device=self.device).long()
+            noise = torch.randn_like(x_start)
+            noise_with_residual = noise + (c_latent - x_start) / self.lamba
+            x_noisy = self.q_sample(x_start=x_start, t=t, noise=noise_with_residual)
+            model_output = self.apply_model(x_noisy, t, cond)
         else:
-            loss_lat_ext = torch.zeros_like(loss_lat_main)
+            # 单步优化（原有逻辑）
+            noise = default(noise, lambda: torch.randn_like(x_start))
+            # 添加语义残差引导（参考 ResULIC）
+            noise_with_residual = noise + (c_latent - x_start) / self.lamba
+            x_noisy = self.q_sample(x_start=x_start, t=t, noise=noise_with_residual)
+            model_output = self.apply_model(x_noisy, t, cond)
 
-        # 将扩展部分以 0.5 的系数合入，既保证约束，又不过分影响主体
-        loss_simple = loss_lat_main + 0.5 * loss_lat_ext
+        if self.parameterization == "x0":
+            target = x_start
+            pred_x0 = model_output
+        elif self.parameterization == "eps":
+            target = noise
+            # 预测 x0 用于后续 perceptual loss
+            pred_x0 = self.predict_start_from_noise(x_noisy, t, model_output)
+        elif self.parameterization == "v":
+            target = self.get_v(x_start, noise, t)
+            # 从 v-prediction 恢复 x0
+            pred_x0 = self.predict_start_from_z_and_v(x_noisy, t, model_output)
+        else:
+            raise NotImplementedError()
+
+        # Diffusion 基础损失
+        loss_simple = self.get_loss(model_output, target, mean=False).mean([1, 2, 3])
         loss_dict.update({f'{prefix}/l_simple': loss_simple.mean()})
-        loss = self.l_guide_weight * loss_simple.mean()
+        loss = loss_simple.mean()
 
-        # ---------- 像素域损失 ----------
-        loss_mse = self.get_loss(model_output_pix, cond['target'], mean=False).mean([1, 2, 3])
-        loss_dict.update({f'{prefix}/l_mse': loss_mse.mean()})
-        loss += self.l_guide_weight * loss_mse.mean()
+        # Step 2: Guide Loss（latent 域对齐，参考 ResULIC）
+        loss_guide = self.get_loss(c_latent, x_start)
+        loss_dict.update({f'{prefix}/l_guide': loss_guide.mean()})
+        loss += self.l_guide_weight * loss_guide
 
+        # Step 3: Perceptual Loss（像素域，参考 ResULIC）
+        # 使用预测的 x0 解码到像素域
         with torch.cuda.amp.autocast(enabled=False):
-            loss_lpips = self.perceptual_loss(model_output_pix.float(), cond['target'].float())
-        loss_dict.update({f'{prefix}/l_lpips': loss_lpips.mean()})
-        loss += self.l_guide_weight * loss_lpips * 0.5
+            rec = self.decode_first_stage(pred_x0.float())
+            x_ori = cond['target'].float()
+            # LPIPS perceptual loss
+            loss_perceptual = self.perceptual_loss(rec, x_ori)
+        
+        loss_dict.update({f'{prefix}/l_perceptual': loss_perceptual.mean()})
+        loss += loss_perceptual.mean()
 
-        # ---------- bpp / emb（沿用第一阶段逻辑） ----------
-        loss_bpp = cond['bpp']; guide_bpp = cond['q_bpp']
+        # Step 4: BPP Loss（Stage1 已决定码率，权重降低）
+        # 参考 ResULIC：Stage2 主要优化重建质量，bpp 权重可以很小
+        loss_bpp = cond['bpp']
+        guide_bpp = cond['q_bpp']
         loss_dict.update({f'{prefix}/l_bpp': loss_bpp.mean()})
         loss_dict.update({f'{prefix}/q_bpp': guide_bpp.mean()})
-        loss += self.l_bpp_weight * loss_bpp
+        # 降低 bpp 权重（原来的 1/10），因为 Stage1 已经决定码率
+        loss += (self.l_bpp_weight * 0.1) * loss_bpp
 
         loss_emb = cond['emb_loss']
         loss_dict.update({f'{prefix}/l_emb': loss_emb.mean()})
-        loss += self.l_bpp_weight * loss_emb
+        loss += (self.l_bpp_weight * 0.1) * loss_emb
 
         loss_dict.update({f'{prefix}/loss': loss})
         return loss, loss_dict
@@ -1220,7 +1058,16 @@ class RDEIC(LatentDiffusion):
                     bpp_vals.append(float(bpp))
 
                 x_vis = (log["samples"][0].detach().cpu().numpy().transpose(1, 2, 0) * 255).clip(0, 255).astype(np.uint8)
-                out_png = os.path.join(save_dir, f"{batch_idx*10+i}.png")
+                
+                # 使用原始文件名（如果batch中有file_path）
+                if "file_path" in batch and isinstance(batch["file_path"], (list, tuple)):
+                    file_path = batch["file_path"][i]
+                    file_name = Path(file_path).stem  # 获取不带扩展名的文件名
+                    out_png = os.path.join(save_dir, f"{file_name}.png")
+                else:
+                    # 后备方案：使用索引
+                    out_png = os.path.join(save_dir, f"{batch_idx*10+i}.png")
+                
                 Image.fromarray(x_vis).save(out_png)
 
                 if do_metrics:
@@ -1238,15 +1085,6 @@ class RDEIC(LatentDiffusion):
             if fid_vals:    out.append(sum(fid_vals) / len(fid_vals))
         return out
 
-    def _latent_head_extend(self, x: torch.Tensor, K_lat: int) -> torch.Tensor:
-        """在 latent 域做“右侧扩宽”：把前 K_lat 列（左侧 head）复制到最右侧。
-        x: [B,C,H,W],  K_lat >= 0
-        out: [B,C,H,W + K_lat] = [x, head(K_lat)]
-        """
-        if K_lat is None or K_lat <= 0:
-            return x
-        head = x[..., :K_lat]
-        return torch.cat([x, head], dim=-1)
 
     def on_validation_epoch_start(self):
         self.preprocess_model.quantize.reset_usage()

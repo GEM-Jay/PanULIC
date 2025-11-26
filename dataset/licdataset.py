@@ -12,7 +12,7 @@ import torch.utils.data as data
 from utils.resize import ResizeToWidth64x
 from utils.file import load_file_list
 from utils.image import center_crop_arr, augment, random_crop_arr, random_crop_arr_256
-from residual_prompt import ResidualPromptDB
+from utils.pano_prompt import PanoPromptDB
 
 
 class LICDataset(data.Dataset):
@@ -25,7 +25,8 @@ class LICDataset(data.Dataset):
             use_hflip: bool,
             use_rot: bool,
             resize_cfg: dict = None,
-            residual_json: str = None,
+            prompt_json: str = None,  # 全景图描述性 prompt JSON 文件
+            use_panorama_shift: bool = False,  # 全景图数据增强：随机水平循环移位
     ) -> "LICDataset":
         super(LICDataset, self).__init__()
         self.file_list = file_list
@@ -35,6 +36,7 @@ class LICDataset(data.Dataset):
         assert self.crop_type in ["none", "center", "random"]
         self.use_hflip = use_hflip
         self.use_rot = use_rot
+        self.use_panorama_shift = use_panorama_shift  # 全景图水平循环移位
 
         # 可选的宽度对齐下采样（等比例缩放高度）
         self.resize = None
@@ -43,8 +45,8 @@ class LICDataset(data.Dataset):
             assert target_w % 64 == 0, "resize_cfg.target_w 必须是 64 的倍数"
             self.resize = ResizeToWidth64x(target_w)
 
-        # 残差语义数据库（人类可读 prompt）
-        self.res_db = ResidualPromptDB(residual_json) if residual_json is not None else None
+        # 全景图描述数据库
+        self.prompt_db = PanoPromptDB(prompt_json) if prompt_json is not None else None
 
     def __getitem__(self, index: int) -> Dict[str, Union[np.ndarray, str]]:
         # load gt image
@@ -80,21 +82,28 @@ class LICDataset(data.Dataset):
         # hwc, [0, 255] to [0, 1], float32
         img_gt = (pil_img_gt / 255.0).astype(np.float32)
 
+        # 全景图数据增强：随机水平循环移位（在 hflip/rotation 之前）
+        if self.use_panorama_shift:
+            H, W, C = img_gt.shape
+            # 随机移位量：[0, W)
+            shift = np.random.randint(0, W)
+            img_gt = np.roll(img_gt, shift, axis=1)  # 沿宽度方向循环移位
+
         # random horizontal flip / rotation
         img_gt = augment(img_gt, hflip=self.use_hflip, rotation=self.use_rot, return_status=False)
 
         # [-1, 1]
         target = (img_gt * 2 - 1).astype(np.float32)
 
-        # 残差语义 prompt（若无 JSON，则为空字符串）
-        residual_prompt = ""
-        if self.res_db is not None:
-            residual_prompt = self.res_db.get_full_prompt(gt_path)
+        # 全景图描述 prompt（若无 JSON，则为空字符串）
+        pano_prompt = ""
+        if self.prompt_db is not None:
+            pano_prompt = self.prompt_db.get_full_prompt(gt_path)
 
         return dict(
             jpg=target,
-            txt="",
-            residual_prompt=residual_prompt,
+            txt=pano_prompt,  # 直接使用描述性 prompt 作为 text 条件
+            file_path=gt_path,  # 保存文件路径，用于输出文件名
         )
 
     def __len__(self) -> int:

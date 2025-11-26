@@ -49,6 +49,26 @@ def Normalize(in_channels, num_groups=32):
     return torch.nn.GroupNorm(num_groups=num_groups, num_channels=in_channels, eps=1e-6, affine=True)
 
 
+def circular_pad_2d(x, pad_h, pad_w):
+    """
+    对全景图（ERP）进行循环 padding
+    - 水平方向：circular padding（左右边界应该无缝连接）
+    - 垂直方向：constant padding（上下极点不循环）
+    
+    Args:
+        x: [B, C, H, W]
+        pad_h: 垂直方向 padding 大小
+        pad_w: 水平方向 padding 大小
+    """
+    # 水平方向循环 padding
+    if pad_w > 0:
+        x = torch.nn.functional.pad(x, (pad_w, pad_w, 0, 0), mode='circular')
+    # 垂直方向标准 padding
+    if pad_h > 0:
+        x = torch.nn.functional.pad(x, (0, 0, pad_h, pad_h), mode='constant', value=0)
+    return x
+
+
 class Upsample(nn.Module):
     def __init__(self, in_channels, with_conv):
         super().__init__()
@@ -58,11 +78,12 @@ class Upsample(nn.Module):
                                         in_channels,
                                         kernel_size=3,
                                         stride=1,
-                                        padding=1)
+                                        padding=0)  # 使用 circular padding，所以 padding=0
 
     def forward(self, x):
         x = torch.nn.functional.interpolate(x, scale_factor=2.0, mode="nearest")
         if self.with_conv:
+            x = circular_pad_2d(x, pad_h=1, pad_w=1)  # 全景图 circular padding
             x = self.conv(x)
         return x
 
@@ -81,8 +102,9 @@ class Downsample(nn.Module):
 
     def forward(self, x):
         if self.with_conv:
-            pad = (0,1,0,1)
-            x = torch.nn.functional.pad(x, pad, mode="constant", value=0)
+            # 全景图 circular padding（水平循环，垂直非对称）
+            x = circular_pad_2d(x, pad_h=0, pad_w=0)  # 先不 pad
+            x = torch.nn.functional.pad(x, (0, 1, 0, 1), mode='circular')  # 水平循环
             x = self.conv(x)
         else:
             x = torch.nn.functional.avg_pool2d(x, kernel_size=2, stride=2)
@@ -103,7 +125,7 @@ class ResnetBlock(nn.Module):
                                      out_channels,
                                      kernel_size=3,
                                      stride=1,
-                                     padding=1)
+                                     padding=0)  # 使用 circular padding
         if temb_channels > 0:
             self.temb_proj = torch.nn.Linear(temb_channels,
                                              out_channels)
@@ -113,25 +135,26 @@ class ResnetBlock(nn.Module):
                                      out_channels,
                                      kernel_size=3,
                                      stride=1,
-                                     padding=1)
+                                     padding=0)  # 使用 circular padding
         if self.in_channels != self.out_channels:
             if self.use_conv_shortcut:
                 self.conv_shortcut = torch.nn.Conv2d(in_channels,
                                                      out_channels,
                                                      kernel_size=3,
                                                      stride=1,
-                                                     padding=1)
+                                                     padding=0)  # 使用 circular padding
             else:
                 self.nin_shortcut = torch.nn.Conv2d(in_channels,
                                                     out_channels,
                                                     kernel_size=1,
                                                     stride=1,
-                                                    padding=0)
+                                                    padding=0)  # 1x1 卷积不需要 padding
 
     def forward(self, x, temb):
         h = x
         h = self.norm1(h)
         h = nonlinearity(h)
+        h = circular_pad_2d(h, pad_h=1, pad_w=1)  # 全景图 circular padding
         h = self.conv1(h)
 
         if temb is not None:
@@ -140,13 +163,15 @@ class ResnetBlock(nn.Module):
         h = self.norm2(h)
         h = nonlinearity(h)
         h = self.dropout(h)
+        h = circular_pad_2d(h, pad_h=1, pad_w=1)  # 全景图 circular padding
         h = self.conv2(h)
 
         if self.in_channels != self.out_channels:
             if self.use_conv_shortcut:
+                x = circular_pad_2d(x, pad_h=1, pad_w=1)  # 全景图 circular padding
                 x = self.conv_shortcut(x)
             else:
-                x = self.nin_shortcut(x)
+                x = self.nin_shortcut(x)  # 1x1 卷积不需要 padding
 
         return x+h
 
@@ -516,14 +541,15 @@ class Encoder(nn.Module):
                                         2*z_channels if double_z else z_channels,
                                         kernel_size=3,
                                         stride=1,
-                                        padding=1)
+                                        padding=0)  # 使用 circular padding
 
     def forward(self, x):
         # timestep embedding
         temb = None
 
         # downsampling
-        hs = [self.conv_in(x)]
+        x_padded = circular_pad_2d(x, pad_h=1, pad_w=1)  # 全景图 circular padding
+        hs = [self.conv_in(x_padded)]
         for i_level in range(self.num_resolutions):
             for i_block in range(self.num_res_blocks):
                 h = self.down[i_level].block[i_block](hs[-1], temb)
@@ -572,7 +598,8 @@ class Encoder(nn.Module):
         # end
         h = self.norm_out(h)
         h = nonlinearity(h)
-        c = h       
+        c = h
+        h = circular_pad_2d(h, pad_h=1, pad_w=1)  # 全景图 circular padding
         h = self.conv_out(h)
         return h, c
 
@@ -606,7 +633,7 @@ class Decoder(nn.Module):
                                        block_in,
                                        kernel_size=3,
                                        stride=1,
-                                       padding=1)
+                                       padding=0)  # 使用 circular padding
 
         # middle
         self.mid = nn.Module()
@@ -648,7 +675,7 @@ class Decoder(nn.Module):
                                         out_ch,
                                         kernel_size=3,
                                         stride=1,
-                                        padding=1)
+                                        padding=0)  # 使用 circular padding
 
     def forward(self, z):
         #assert z.shape[1:] == self.z_shape[1:]
@@ -658,7 +685,8 @@ class Decoder(nn.Module):
         temb = None
 
         # z to block_in
-        h = self.conv_in(z)
+        z_padded = circular_pad_2d(z, pad_h=1, pad_w=1)  # 全景图 circular padding
+        h = self.conv_in(z_padded)
 
         # middle
         h = self.mid.block_1(h, temb)
@@ -680,6 +708,7 @@ class Decoder(nn.Module):
 
         h = self.norm_out(h)
         h = nonlinearity(h)
+        h = circular_pad_2d(h, pad_h=1, pad_w=1)  # 全景图 circular padding
         h = self.conv_out(h)
         if self.tanh_out:
             h = torch.tanh(h)

@@ -1,0 +1,131 @@
+# PanULIC 训练统一入口
+# 用途: 修改下方参数快速切换训练模式
+# 命令: python train.py --config configs/train.yaml
+
+# ============================================
+# 快速配置区 - 修改这里切换训练模式
+# ============================================
+
+# 训练阶段: 1=Stage1基础压缩, 2=Stage2语义辅助
+_stage: 1
+
+# 码率选择: 4=高码率(~0.03bpp), 12=低码率(~0.01bpp)
+_bpp: 12
+
+# GPU设备
+_gpu: 0
+
+# 训练轮数
+_epochs: 100
+
+# Stage1 checkpoint路径（Stage2时修改这里）
+_stage1_ckpt: ./logs/stage1_bpp12/checkpoints/last.ckpt
+
+# ============================================
+# 以下配置自动生成，一般不需要修改
+# ============================================
+
+data:
+  target: dataset.data_module.DataModule
+  params:
+    train_config:
+      target: dataset.lic_dataset.LICDataset
+      params:
+        img_dir_path: ./dataset/train
+        txt_dir_path: ./dataset/train_prompt
+        target_w: 1024
+        max_pics: -1
+    train_loader_config:
+      batch_size: 2
+      num_workers: 8
+      shuffle: true
+    val_config:
+      target: dataset.lic_dataset.LICDataset
+      params:
+        img_dir_path: ./dataset/val
+        txt_dir_path: ./dataset/val_prompt
+        target_w: 1024
+        max_pics: -1
+    val_loader_config:
+      batch_size: 1
+      num_workers: 2
+      shuffle: false
+
+model:
+  config: ./configs/model/rdeic.yaml
+  # Stage1: ~  Stage2: checkpoint路径
+  resume: ~
+  params:
+    val_eval_metrics: true
+    # Stage1: false  Stage2: true
+    is_refine: false
+    # bpp12用5, bpp4的Stage2用10
+    fixed_step: 5
+    l_guide_weight: 1.0
+    l_bpp_weight: 12
+    vae_blend_enabled: false
+    train_blend_net: false
+    extend_k_pix: 0
+    train_pfo_iters: 1  # Stage2: 低码率设为 3，高码率设为 1
+
+lightning:
+  seed: 231
+  trainer:
+    accelerator: gpu
+    devices: [0]
+    # Stage1: 32  Stage2: 16-mixed
+    precision: 32
+    default_root_dir: ./logs/stage1_bpp12
+    max_epochs: 100
+    check_val_every_n_epoch: 4
+    log_every_n_steps: 200
+    accumulate_grad_batches: 1
+  callbacks:
+    - target: model.callbacks.ModelCheckpoint
+      params:
+         monitor: "val/psnr"
+         mode: "max"
+         save_top_k: 5
+         save_last: true
+         auto_insert_metric_name: false
+         filename: "ep{epoch:03d}-psnr{val_psnr:.3f}"
+         every_n_epochs: 1
+
+
+# ============================================
+# 使用说明
+# ============================================
+# 
+# Stage1 低码率:
+#   _stage: 1, _bpp: 12
+#   resume: ~
+#   is_refine: false
+#   fixed_step: 5
+#   precision: 32
+#   default_root_dir: ./logs/stage1_bpp12
+#
+# Stage1 高码率:
+#   _stage: 1, _bpp: 4
+#   resume: ~
+#   is_refine: false
+#   fixed_step: 5
+#   precision: 32
+#   default_root_dir: ./logs/stage1_bpp4
+#
+# Stage2 低码率:
+#   _stage: 2, _bpp: 12
+#   resume: ./logs/stage1_bpp12/checkpoints/last.ckpt
+#   is_refine: true
+#   fixed_step: 5
+#   use_text_image_align: true
+#   precision: 16-mixed
+#   default_root_dir: ./logs/stage2_bpp12
+#
+# Stage2 高码率:
+#   _stage: 2, _bpp: 4
+#   resume: ./logs/stage1_bpp4/checkpoints/last.ckpt
+#   is_refine: true
+#   fixed_step: 10
+#   use_text_image_align: true
+#   precision: 16-mixed
+#   default_root_dir: ./logs/stage2_bpp4

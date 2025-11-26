@@ -1,0 +1,65 @@
+# Stage1 高码率训练 (bpp ~0.03)
+# 用途: 训练基础压缩模型，高质量低压缩率
+# 命令: python train.py --config configs/stage1_bpp4.yaml
+
+data:
+  target: dataset.data_module.DataModule
+  params:
+    train_config:
+      target: dataset.lic_dataset.LICDataset
+      params:
+        img_dir_path: ./dataset/train
+        txt_dir_path: ./dataset/train_prompt
+        target_w: 1024
+        max_pics: -1
+    train_loader_config:
+      batch_size: 2
+      num_workers: 8
+      shuffle: true
+    val_config:
+      target: dataset.lic_dataset.LICDataset
+      params:
+        img_dir_path: ./dataset/val
+        txt_dir_path: ./dataset/val_prompt
+        target_w: 1024
+        max_pics: -1
+    val_loader_config:
+      batch_size: 1
+      num_workers: 2
+      shuffle: false
+
+model:
+  config: ./configs/model/rdeic.yaml
+  resume: ~
+  params:
+    val_eval_metrics: true
+    is_refine: false
+    fixed_step: 5
+    l_guide_weight: 1.0
+    l_bpp_weight: 4
+    vae_blend_enabled: false
+    train_blend_net: false
+    extend_k_pix: 0
+
+lightning:
+  seed: 231
+  trainer:
+    accelerator: gpu
+    devices: [0]
+    precision: 32
+    default_root_dir: ./logs/stage1_bpp4
+    max_epochs: 100
+    check_val_every_n_epoch: 4
+    log_every_n_steps: 200
+    accumulate_grad_batches: 1
+  callbacks:
+    - target: model.callbacks.ModelCheckpoint
+      params:
+         monitor: "val/psnr"
+         mode: "max"
+         save_top_k: 5
+         save_last: true
+         auto_insert_metric_name: false
+         filename: "ep{epoch:03d}-psnr{val_psnr:.3f}"
+         every_n_epochs: 1
+
