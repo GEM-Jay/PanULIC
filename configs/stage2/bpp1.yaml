@@ -1,0 +1,89 @@
+# Stage2 高码率训练 (bpp ~0.03)
+# 用途: 在Stage1基础上，用语义信息辅助重建
+# 前置: 需要先训练 stage1_bpp4.yaml
+# 命令: python train.py --config configs/stage2_bpp4.yaml
+
+data:
+  target: dataset.data_module.DataModule
+  params:
+    train_config:
+      dataset:
+        target: dataset.licdataset.LICDataset
+        params:
+          file_list: ./datalists/train.list
+          out_size: 512
+          crop_type: "none"
+          use_hflip: false
+          use_rot: false
+          resize_cfg:
+            enabled: true
+            target_w: 1536
+          # prompt_json: ./prompt/train_prompt.json
+          prompt_json: null
+          use_panorama_shift: false
+          enable_semantic: false  # 启用语义
+      data_loader:
+        batch_size: 16
+        num_workers: 8
+        shuffle: true
+    val_config:
+      dataset:
+        target: dataset.licdataset.LICDataset
+        params:
+          file_list: ./datalists/valid.list
+          out_size: 512
+          crop_type: "none"
+          use_hflip: false
+          use_rot: false
+          resize_cfg:
+            enabled: true
+            target_w: 1536
+          # prompt_json: ./prompt/valid_prompt.json
+          prompt_json: null
+          use_panorama_shift: false
+          enable_semantic: false  # 启用语义
+      data_loader:
+        batch_size: 16
+        num_workers: 2
+        shuffle: false
+
+model:
+  config: ./configs/model/rdeic.yaml
+  resume: weight/step1_1_1/last.ckpt
+  params:
+    val_eval_metrics: true
+    is_refine: true
+    fixed_step: 10
+    learning_rate: 1e-4  # 覆盖默认学习率（ResULIC对齐）
+    l_guide_weight: 1.0
+    l_bpp_weight: 4
+    vae_blend_enabled: false
+    train_blend_net: false
+    extend_k_pix: 0
+    
+    # ===== eps 模式配置（与 Stage1 对齐，ResULIC验证）=====
+    parameterization: "eps"  # 预测噪声（必须与 Stage1 一致）
+    use_ema: true            # 启用 EMA 提升稳定性
+lightning:
+  seed: 231
+  trainer:
+    accelerator: gpu
+    devices: [4]
+    precision: 16
+    default_root_dir: ./logs/stage2_bpp1_wo_eps
+    gradient_clip_val: 1.0  # 梯度裁剪防止爆炸
+    max_epochs: 100
+    check_val_every_n_epoch: 4
+    log_every_n_steps: 200
+    accumulate_grad_batches: 1
+  callbacks:
+    - target: model.callbacks.ModelCheckpoint
+      params:
+         monitor: "val/ws_psnr"
+         mode: "max"
+         save_top_k: 5
+         save_last: true
+         auto_insert_metric_name: false
+         filename: "ep{epoch:03d}-wspsnr{val_ws_psnr:.3f}"
+         every_n_epochs: 1
+

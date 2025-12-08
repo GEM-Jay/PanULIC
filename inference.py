@@ -2,36 +2,14 @@
 """
 RDEIC 推理脚本（第二阶段 / refine 阶段）
 
-新管线要点（本脚本逻辑）：
-
-1) 读入全景图，必要时缩放到工作分辨率（例如 train 模式下 1024x512）；
-2) 再 pad 到 64 的倍数（只在推理内部使用）；
-3) 直接对 pad 后的图做压缩（码流只覆盖当前工作分辨率 H0_in×W0_in）；
-4) 从码流解出 c_latent, guide_hint；
-5) 计算像素扩展宽度 K_pix，换算成 latent 扩展宽度 K_lat：
-      K_lat = K_pix // first_stage_downsample
-6) 在 latent 域做“右侧扩宽”：把左侧 K_lat 列复制到最右侧：
-      c_ext = [c_latent, c_latent[..., :K_lat]]
-7) 在扩宽后的 latent 上跑扩散采样（control / guide 同步扩宽）；
-8) VAE 解码一次，内部使用右侧 tail 做左侧融合，然后去 pad、裁回工作分辨率 H0_in×W0_in；
-9) 只保存一张最终图（融合 + 裁剪回工作分辨率的 ERP）。
-
-说明：
-- 当 resize_mode="train" 时，工作分辨率为 1024x512：
-    * 压缩/解码/扩散都在 1024x512 域内进行；
-    * bpp 以 1024x512 的像素数为分母；
-    * 最终输出图像为 1024x512。
-- 当 resize_mode="original" 时，工作分辨率为输入原图分辨率：
-    * bpp 以原图像素数为分母；
-    * 输出分辨率为原图分辨率。
-
-本版额外修改：
-- 强制关闭 LatentDiffusion 的 VAE 分块处理（split_input_params = None），
-  让 encode/decode 都走整图路径，方便排查棋盘/点阵伪影。
+更新要点：
+1) 使用 PanoPromptDB 替代 ResidualPromptDB
+2) 删除所有下采样逻辑，统一使用原图分辨率
+3) 支持语义信息辅助生成
 """
 
 import os
-os.environ["CUDA_VISIBLE_DEVICES"] = "7"
+os.environ["CUDA_VISIBLE_DEVICES"] = "6"
 
 from argparse import ArgumentParser, Namespace
 from typing import List, Tuple
@@ -42,7 +20,7 @@ import einops
 import pytorch_lightning as pl
 from PIL import Image
 from omegaconf import OmegaConf
-import time  # 计时
+import time
 
 from ldm.xformers_state import disable_xformers
 from model.spaced_sampler_relay import SpacedSampler
@@ -51,12 +29,12 @@ from model.rdeic import RDEIC
 from utils.common import instantiate_from_config, load_state_dict
 from utils.file import list_image_files, get_file_name_parts
 from utils.image import pad
-from utils.residual_prompt import ResidualPromptDB  # 残差语义支持
+from utils.pano_prompt import PanoPromptDB
 
 
 def latent_tail_extend(x: torch.Tensor, K_lat: int) -> torch.Tensor:
     """
-    在 latent 域做“右侧扩宽”：把左侧 K_lat 列复制到最右侧。
+    在 latent 域做"右侧扩宽"：把左侧 K_lat 列复制到最右侧。
     输入 x: [B, C, H, W]，输出: [B, C, H, W+K_lat]
     """
     if K_lat is None or K_lat <= 0:
@@ -78,36 +56,16 @@ def process(
     guidance_scale: float,
     c_crossattn: List[torch.Tensor],
     extend_px: int = -1,
-    resize_mode: str = "original",  # original / train
 ) -> Tuple[List[np.ndarray], float]:
 
     assert len(imgs) > 0
     n_samples = len(imgs)
 
-    # 原始图分辨率（仅用于 original 模式；train 模式只是“数据来源”的尺寸）
-    H0_orig, W0_orig = imgs[0].shape[:2]
+    # 原图分辨率
+    H0, W0 = imgs[0].shape[:2]
 
-    # 根据模式决定工作分辨率：
-    # - original: 工作分辨率 = 原图尺寸
-    # - train   : 工作分辨率 = 1024x512（与训练保持一致）
-    imgs_proc = imgs
-    if resize_mode == "train":
-        target_w, target_h = 1024, 512
-        imgs_proc = []
-        for arr in imgs:
-            h, w = arr.shape[:2]
-            if h == target_h and w == target_w:
-                imgs_proc.append(arr)
-            else:
-                pil = Image.fromarray(arr)
-                pil = pil.resize((target_w, target_h), Image.BICUBIC)
-                imgs_proc.append(np.array(pil))
-
-    # 工作分辨率（后续 pad / 解码 / 裁剪都按这个来）
-    H0_in, W0_in = imgs_proc[0].shape[:2]
-
-    # pad 到 64 的倍数（只在内部使用）
-    imgs_pad = [pad(x, scale=64) for x in imgs_proc]
+    # pad 到 64 的倍数
+    imgs_pad = [pad(x, scale=64) for x in imgs]
     x_np = np.stack(imgs_pad).astype(np.float32) / 255.0
     x = torch.from_numpy(x_np).to(model.device)
     x = einops.rearrange(x, "n h w c -> n c h w").contiguous()
@@ -115,22 +73,15 @@ def process(
     B, C, H_pad, W_pad = x.shape
     assert B == n_samples
 
-    # === bpp 口径：
-    # - original: 使用原始分辨率 H0_orig × W0_orig
-    # - train   : 使用工作分辨率 H0_in × W0_in
-    if resize_mode == "train":
-        H_bpp, W_bpp = H0_in, W0_in
-    else:
-        H_bpp, W_bpp = H0_orig, W0_orig
-
+    # 使用原图尺寸计算 bpp
     bpp = model.apply_condition_compress(
         x,
         stream_path=stream_path,
-        H=H_bpp,
-        W=W_bpp,
+        H=H0,
+        W=W0,
     )
 
-    # 解码出 c_latent, guide_hint（latent+控制信息）
+    # 解码出 c_latent, guide_hint
     c_latent, guide_hint = model.apply_condition_decompress(stream_path)
     c_latent = c_latent.to(model.device)
     if guide_hint is not None:
@@ -146,7 +97,7 @@ def process(
     ds = int(getattr(model, "first_stage_downsample", 8))
     K_lat = K_pix // max(ds, 1)
 
-    # latent 右侧扩宽（只在 refine 阶段使用）
+    # latent 右侧扩宽
     if model.is_refine and K_lat > 0:
         c_latent_ext = latent_tail_extend(c_latent, K_lat)
         guide_hint_ext = (
@@ -156,7 +107,7 @@ def process(
     else:
         c_latent_ext = c_latent
         guide_hint_ext = guide_hint
-        K_pix = 0  # 没有扩展，方便下游调试
+        K_pix = 0
 
     cond = {
         "c_latent": [c_latent_ext],
@@ -167,7 +118,7 @@ def process(
     b, cch, h_lat, w_lat = c_latent_ext.shape
     shape = (b, model.channels, h_lat, w_lat)
 
-    # 构造起始噪声（从 c_latent_ext 出发加噪，然后再去噪）
+    # 构造起始噪声
     t = torch.ones((b,), device=model.device, dtype=torch.long) * (model.used_timesteps - 1)
     noise = torch.randn_like(c_latent_ext)
     x_T = model.q_sample(x_start=c_latent_ext, t=t, noise=noise)
@@ -196,22 +147,17 @@ def process(
             eta=0.0,
         )
 
-    # 告诉 VAE pad 后的原始宽度（用于内部融合逻辑）
+    # VAE 解码
     model._static_W0_pix = int(W_pad)
-
-    # 解码 + 去 pad + 裁剪回工作分辨率（H0_in, W0_in）
     x_rec_full = model.decode_first_stage(samples)
     x_rec_pad = x_rec_full[..., :H_pad, :W_pad]
-    x_rec = x_rec_pad[..., :H0_in, :W0_in]
+    x_rec = x_rec_pad[..., :H0, :W0]
 
-    # 反归一化到 uint8
+    # 反归一化
     x_out = ((x_rec + 1.0) / 2.0).clamp(0.0, 1.0)
     x_out = einops.rearrange(x_out, "b c h w -> b h w c")
     x_out = (x_out * 255.0).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
 
-    # 输出：
-    # - original: 工作分辨率=原图分辨率 ⇒ 输出=原图分辨率
-    # - train   : 工作分辨率=1024x512 ⇒ 输出=1024x512
     preds_final = [x_out[i] for i in range(n_samples)]
 
     return preds_final, float(bpp)
@@ -232,19 +178,10 @@ def parse_args() -> Namespace:
     p.add_argument("--extend_px", type=int, default=-1)
 
     p.add_argument(
-        "--resize_mode",
+        "--prompt_json",
         type=str,
-        default="original",
-        choices=["original", "train"],
-        help="original: 按原图分辨率推理; train: 缩放到 1024x512 域内扩散与评估",
-    )
-
-    # 残差语义 JSON（可选）
-    p.add_argument(
-        "--residual_json",
-        type=str,
-        default=None,
-        help="残差语义 JSON 文件路径；若为 None，则不使用文本残差信息",
+        default="./prompt/test_prompt.json",
+        help="全景图语义描述 JSON 文件路径"
     )
 
     return p.parse_args()
@@ -273,23 +210,18 @@ def main() -> None:
     model.freeze()
     model.to(args.device).eval()
 
-    # ★ 关键：禁用 VAE 分块处理（encode + decode 都走整图）
+    # 禁用 VAE 分块处理
     if hasattr(model, "split_input_params"):
         print(f"[INFO] disable VAE split_input_params (was {model.split_input_params})")
         model.split_input_params = None
 
-    # ===== 残差语义数据库（可选） =====
-    res_db = None
-    if args.residual_json is not None:
-        if os.path.isfile(args.residual_json):
-            res_db = ResidualPromptDB(args.residual_json)
-            try:
-                n_entries = len(getattr(res_db, "db", {}))
-            except Exception:
-                n_entries = -1
-            print(f"[INFO] residual_json loaded: {args.residual_json} (entries={n_entries})")
-        else:
-            print(f"[WARN] residual_json not found: {args.residual_json}, 忽略文本残差")
+    # 加载全景语义数据库
+    prompt_db = None
+    if args.prompt_json and os.path.isfile(args.prompt_json):
+        prompt_db = PanoPromptDB(args.prompt_json)
+        print(f"[INFO] Loaded panorama prompts from: {args.prompt_json}")
+    else:
+        print("[INFO] No prompt file provided, using empty prompts")
 
     src = args.input
     if os.path.isdir(src):
@@ -302,15 +234,10 @@ def main() -> None:
 
     print(f"[INFO] device={args.device}")
     print(f"[INFO] steps={args.steps} sampler={args.sampler}")
-    print(f"[INFO] extend_px={args.extend_px} (YAML 默认={getattr(model, 'extend_k_pix_default', 'N/A')})")
-    print(f"[INFO] resize_mode={args.resize_mode}  (original=原图域, train=1024x512 域)")
-    if res_db is not None:
-        print("[INFO] text residual conditioning ENABLED")
-    else:
-        print("[INFO] text residual conditioning DISABLED (no residual_json)")
+    print(f"[INFO] extend_px={args.extend_px}")
 
     bpps = []
-    times = []   # 记录每张图耗时
+    times = []
 
     # 逐张推理
     for file_path in paths:
@@ -334,20 +261,14 @@ def main() -> None:
         os.makedirs(parent_path, exist_ok=True)
         os.makedirs(stream_parent_path, exist_ok=True)
 
-        # 文本条件（base + residual，可选）
-        if res_db is not None:
-            img_abs = os.path.abspath(file_path)
-            residual_prompt = res_db.get_full_prompt(img_abs)
-            if residual_prompt:
-                c_base = model.get_learned_conditioning([""])
-                c_res  = model.get_learned_conditioning([residual_prompt])
-                c_crossattn = [c_base, c_res]
-            else:
-                c_crossattn = [model.get_learned_conditioning([""])]
+        # 获取语义 prompt
+        pano_prompt = ""
+        if prompt_db is not None:
+            pano_prompt = prompt_db.get_full_prompt(file_path)
+            c_crossattn = [model.get_learned_conditioning([pano_prompt])]
         else:
             c_crossattn = [model.get_learned_conditioning([""])]
 
-        # ====== 开始计时 ======
         t0 = time.time()
 
         preds_final, bpp = process(
@@ -359,14 +280,13 @@ def main() -> None:
             guidance_scale=args.guidance_scale,
             c_crossattn=c_crossattn,
             extend_px=args.extend_px,
-            resize_mode=args.resize_mode,
         )
 
         img_final = preds_final[0]
         Image.fromarray(img_final).save(save_path)
 
         t1 = time.time()
-        dt = t1 - t0   # 单张耗时
+        dt = t1 - t0
         times.append(dt)
 
         bpps.append(bpp)

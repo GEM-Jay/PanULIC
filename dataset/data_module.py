@@ -14,12 +14,24 @@ class DataModule(pl.LightningDataModule):
     
     def __init__(
         self,
-        train_config: str,
-        val_config: str=None
+        train_config,  # 可以是文件路径(str)或配置dict
+        val_config=None
     ) -> "DataModule":
         super().__init__()
-        self.train_config = OmegaConf.load(train_config)
-        self.val_config = OmegaConf.load(val_config) if val_config else None
+        # 支持传入文件路径或直接传入配置dict
+        if isinstance(train_config, str):
+            self.train_config = OmegaConf.load(train_config)
+        else:
+            self.train_config = OmegaConf.create(train_config)
+        
+        if val_config is not None:
+            if isinstance(val_config, str):
+                self.val_config = OmegaConf.load(val_config)
+            else:
+                self.val_config = OmegaConf.create(val_config)
+        else:
+            self.val_config = None
+            
         self.train_batch_size = None
         self.val_batch_size = None
 

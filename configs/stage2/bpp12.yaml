@@ -7,31 +7,47 @@ data:
   target: dataset.data_module.DataModule
   params:
     train_config:
-      target: dataset.lic_dataset.LICDataset
-      params:
-        img_dir_path: ./dataset/train
-        txt_dir_path: ./dataset/train_prompt
-        target_w: 1024
-        max_pics: -1
-    train_loader_config:
-      batch_size: 2
-      num_workers: 8
-      shuffle: true
+      dataset:
+        target: dataset.licdataset.LICDataset
+        params:
+          file_list: ./datalists/train.list
+          out_size: 512
+          crop_type: "none"
+          use_hflip: false
+          use_rot: false
+          resize_cfg:
+            enabled: true
+            target_w: 1536
+          prompt_json: ./prompt/train_prompt.json
+          use_panorama_shift: false
+          enable_semantic: true  # 启用语义
+      data_loader:
+        batch_size: 9
+        num_workers: 8
+        shuffle: true
     val_config:
-      target: dataset.lic_dataset.LICDataset
-      params:
-        img_dir_path: ./dataset/val
-        txt_dir_path: ./dataset/val_prompt
-        target_w: 1024
-        max_pics: -1
-    val_loader_config:
-      batch_size: 1
-      num_workers: 2
-      shuffle: false
+      dataset:
+        target: dataset.licdataset.LICDataset
+        params:
+          file_list: ./datalists/valid.list
+          out_size: 512
+          crop_type: "none"
+          use_hflip: false
+          use_rot: false
+          resize_cfg:
+            enabled: true
+            target_w: 1536
+          prompt_json: ./prompt/valid_prompt.json
+          use_panorama_shift: false
+          enable_semantic: true  # 启用语义
+      data_loader:
+        batch_size: 9
+        num_workers: 2
+        shuffle: false
 
 model:
   config: ./configs/model/rdeic.yaml
-  resume: ./logs/stage1_bpp12/checkpoints/last.ckpt
+  resume: ./weight/step1_1_12/last.ckpt  # ⚠️ 需要用 Stage1 eps 模式训练的权重！
   params:
     val_eval_metrics: true
     is_refine: true
@@ -41,27 +57,42 @@ model:
     vae_blend_enabled: false
     train_blend_net: false
     extend_k_pix: 0
-    train_pfo_iters: 3  # PFO 多步优化：3-5次迭代（低码率建议启用）
+    
+    # ===== eps 模式配置（与 Stage1 对齐，ResULIC验证）=====
+    parameterization: "eps"  # 预测噪声（必须与 Stage1 一致）
+    learning_rate: 1e-4      # ResULIC 对齐的学习率
+    use_ema: true            # 启用 EMA 提升稳定性
+    
+    # 学习率 warmup 配置（避免初期震荡）
+    scheduler_config:
+      target: ldm.lr_scheduler.LambdaLinearScheduler
+      params:
+        warm_up_steps: 500   # Stage2 warmup 步数可以少一些
+        cycle_lengths: [100000]
+        f_start: [0.2]       # 从0.2倍学习率开始（比Stage1更高）
+        f_max: [1.0]
+        f_min: [1.0]
 
 lightning:
   seed: 231
   trainer:
     accelerator: gpu
-    devices: [0]
-    precision: 16-mixed
-    default_root_dir: ./logs/stage2_bpp12
+    devices: [5]
+    precision: 16
+    default_root_dir: ./logs/stage2_bpp12_eps
     max_epochs: 100
     check_val_every_n_epoch: 4
     log_every_n_steps: 200
     accumulate_grad_batches: 1
+    gradient_clip_val: 1.0  # 梯度裁剪防止爆炸
   callbacks:
     - target: model.callbacks.ModelCheckpoint
       params:
-         monitor: "val/psnr"
+         monitor: "val/ws_psnr"
          mode: "max"
          save_top_k: 5
          save_last: true
          auto_insert_metric_name: false
-         filename: "ep{epoch:03d}-psnr{val_psnr:.3f}"
+         filename: "ep{epoch:03d}-wspsnr{val_ws_psnr:.3f}"
          every_n_epochs: 1
 

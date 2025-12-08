@@ -46,24 +46,30 @@ from openai import OpenAI
 DEFAULT_PANO_PROMPT = """
 You are an expert in 360-degree equirectangular (ERP) panoramic images.
 
-Describe this ERP panorama as a comma-separated list of short phrases and keywords.
+Describe this ERP panorama as a comma-separated list of short phrases.
 
-Include:
-- Scene type (indoor/outdoor, location type, style)
-- Spatial layout (what's visible in different directions: front, left, right, back, above, below)
-- Key objects and elements (furniture, buildings, natural features)
-- Lighting conditions (daylight, artificial light, time of day)
-- Colors and materials
-- Atmosphere and mood
-- Any notable ERP characteristics (ceiling/floor details due to pole distortion)
+Requirements:
+- Output exactly 15-20 phrases (not more than 20)
+- Prioritize the most visually distinctive and important features
+- Each phrase should be 2-4 words
+- Total output should be under 60 words
+- Focus on what makes this panorama unique
+
+Include (in order of importance):
+1. Scene type and location (2-3 phrases)
+2. Most prominent visual elements (5-7 phrases)
+3. Lighting and colors (2-3 phrases)
+4. Atmosphere and spatial characteristics (2-3 phrases)
+5. Notable details (2-4 phrases)
 
 Output format:
-Just output a single comma-separated list of descriptive phrases (30-50 phrases total).
-Each phrase should be 2-6 words.
-Do NOT use full sentences or explanations.
+Just output a single comma-separated list. No explanations or sections.
 
-Example output style:
-indoor bedroom, modern minimalist, large window with curtains, wooden wardrobe, study desk, office chair, double bed, white ceiling, hardwood floor, natural daylight, warm artificial lighting, cozy atmosphere, organized space, neutral colors, ...
+Example (good - 15 phrases, ~40 words):
+outdoor landscape, open grassland, winding pathway, distant trees, clear blue sky, natural sunlight, vibrant green vegetation, earthy brown tones, peaceful atmosphere, summer season, wide open space, gentle slopes, scattered wildflowers, textured ground, warm lighting
+
+Example (bad - too many phrases):
+outdoor landscape, natural setting, open field, pathway through grass, sparse vegetation, heather plants, distant trees, clear blue sky, sunlight, midday brightness, warm atmosphere, peaceful mood, vibrant greens, earthy browns, textured ground, shadows cast, soft clouds, expansive horizon, depth perception, slight distortion of edges, natural colors, summer scene, unpaved trail, surrounding flora, natural light, wide-open space, distant hills, inviting path, wildflowers scattered, remote area.
 """.strip()
 
 

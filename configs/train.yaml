@@ -7,19 +7,22 @@
 # ============================================
 
 # 训练阶段: 1=Stage1基础压缩, 2=Stage2语义辅助
-_stage: 1
+_stage: 2
 
 # 码率选择: 4=高码率(~0.03bpp), 12=低码率(~0.01bpp)
-_bpp: 12
+_bpp: 2
 
 # GPU设备
-_gpu: 0
+_gpu: 3
 
 # 训练轮数
 _epochs: 100
 
+# 混合精度: Stage1用32, Stage2用16
+_precision: 16  # Stage2时改为 "16"
+
 # Stage1 checkpoint路径（Stage2时修改这里）
-_stage1_ckpt: ./logs/stage1_bpp12/checkpoints/last.ckpt
+_stage1_ckpt: ./weight/step1_1_2/last.ckpt
 
 # ============================================
 # 以下配置自动生成，一般不需要修改
@@ -66,16 +69,14 @@ model:
     vae_blend_enabled: false
     train_blend_net: false
     extend_k_pix: 0
-    train_pfo_iters: 1  # Stage2: 低码率设为 3，高码率设为 1
 
 lightning:
   seed: 231
   trainer:
     accelerator: gpu
     devices: [0]
-    # Stage1: 32  Stage2: 16-mixed
-    precision: 32
-    default_root_dir: ./logs/stage1_bpp12
+    precision: 16  # 由上面的 _precision 参数控制（Stage1: 32, Stage2: 16）
+    default_root_dir: ./logs/stage1_bpp2
     max_epochs: 100
     check_val_every_n_epoch: 4
     log_every_n_steps: 200
@@ -93,39 +94,27 @@ lightning:
 
 
 # ============================================
-# 使用说明
+# 使用说明（修改上面的参数快速切换）
 # ============================================
 # 
 # Stage1 低码率:
-#   _stage: 1, _bpp: 12
-#   resume: ~
-#   is_refine: false
-#   fixed_step: 5
-#   precision: 32
-#   default_root_dir: ./logs/stage1_bpp12
+#   _stage: 1, _bpp: 12, _precision: 32
+#   → 自动配置: resume: ~, is_refine: false
+#   → 输出目录: logs/stage1_bpp12
 #
 # Stage1 高码率:
-#   _stage: 1, _bpp: 4
-#   resume: ~
-#   is_refine: false
-#   fixed_step: 5
-#   precision: 32
-#   default_root_dir: ./logs/stage1_bpp4
+#   _stage: 1, _bpp: 4, _precision: 32
+#   → 自动配置: resume: ~, is_refine: false
+#   → 输出目录: logs/stage1_bpp4
 #
-# Stage2 低码率:
-#   _stage: 2, _bpp: 12
-#   resume: ./logs/stage1_bpp12/checkpoints/last.ckpt
-#   is_refine: true
-#   fixed_step: 5
-#   use_text_image_align: true
-#   precision: 16-mixed
-#   default_root_dir: ./logs/stage2_bpp12
+# Stage2 低码率 (推荐用 configs/stage2/bpp12.yaml):
+#   _stage: 2, _bpp: 12, _precision: "16"
+#   → 自动配置: resume: stage1 checkpoint, is_refine: true
+#   → 输出目录: logs/stage2_bpp12
+#   → 显存: ~40GB (batch=2, 1024×512)
 #
-# Stage2 高码率:
-#   _stage: 2, _bpp: 4
-#   resume: ./logs/stage1_bpp4/checkpoints/last.ckpt
-#   is_refine: true
-#   fixed_step: 10
-#   use_text_image_align: true
-#   precision: 16-mixed
-#   default_root_dir: ./logs/stage2_bpp4
+# Stage2 高码率 (推荐用 configs/stage2/bpp4.yaml):
+#   _stage: 2, _bpp: 4, _precision: "16"
+#   → 自动配置: resume: stage1 checkpoint, is_refine: true
+#   → 输出目录: logs/stage2_bpp4
+#   → 显存: ~40GB (batch=2, 1024×512)

@@ -520,7 +520,6 @@ class RDEIC(LatentDiffusion):
                  vae_blend_enabled: bool = True,
                  train_blend_net: bool = True,
                  extend_k_pix: int = 64,
-                 train_pfo_iters: int = 1,  # 训练时 PFO 迭代次数（1=不迭代，3-5=多步优化）
                  *args, **kwargs) -> "RDEIC":
         super().__init__(*args, **kwargs)
 
@@ -533,7 +532,6 @@ class RDEIC(LatentDiffusion):
             self.load_preprocess_ckpt(ckpt_path_pre=ckpt_path_pre)
 
         self.sd_locked = sd_locked
-        self.train_pfo_iters = train_pfo_iters if is_refine else 1  # 只在 Stage2 启用
         self.is_refine = is_refine
         self.fixed_step = fixed_step
         self.learning_rate = learning_rate
@@ -548,7 +546,12 @@ class RDEIC(LatentDiffusion):
         self.metric_funcs: Dict[str, Any] = {}
         for _, opt in calculate_metrics.items():
             mopt = opt.copy(); name = mopt.pop('type', None); mopt.pop('better', None)
-            self.metric_funcs[name] = pyiqa.create_metric(name, device=self.device, **mopt)
+            
+            # WS-PSNR需要自定义实现（全景图球面投影加权）
+            if name == 'ws_psnr':
+                self.metric_funcs[name] = self._create_ws_psnr_metric()
+            else:
+                self.metric_funcs[name] = pyiqa.create_metric(name, device=self.device, **mopt)
 
         # 记录最近 val 指标
         self.last_val_psnr = float('nan')
@@ -560,13 +563,95 @@ class RDEIC(LatentDiffusion):
         if self.is_refine:
             self.sampler = SpacedSampler(self)
             self.perceptual_loss = LPIPS(pnet_type='alex')
+            
+            # Stage2: 冻结 preprocess_model (encoder)，保持 BPP 不变
+            for param in self.preprocess_model.parameters():
+                param.requires_grad = False
+            print("[Stage2] preprocess_model (encoder) 已冻结，码率将保持不变")
 
         # 参数保留（但不使用），避免配置文件报错
         self.first_stage_downsample = int(getattr(self, 'first_stage_downsample', self.DEFAULT_DOWNSAMPLE))
 
         # 临时记录
+        self._attention_maps = []
+        self._capture_attention = False
+        self._last_bitrate_map = None
+
+    # ---------------- Attention & Bitrate Capture for Visualization ----------------
+    def enable_attention_capture(self):
+        """启用 Cross-Attention 权重捕获（用于推理时可视化）"""
+        self._attention_maps = []
+        self._capture_attention = True
+        # 注册 hook 到所有 CrossAttention 模块
+        self._register_attention_hooks()
+
+    def disable_attention_capture(self):
+        """禁用并清空 attention 权重"""
+        self._capture_attention = False
+        self._attention_maps = []
+        # 移除 hooks
+        if hasattr(self, '_attention_hooks'):
+            for hook in self._attention_hooks:
+                hook.remove()
+            self._attention_hooks = []
+
+    def get_attention_maps(self):
+        """获取收集到的 attention 权重"""
+        return self._attention_maps
+
+    def _register_attention_hooks(self):
+        """注册 hooks 到 UNet 的 CrossAttention 层"""
+        from ldm.modules.attention import CrossAttention, MemoryEfficientCrossAttention
+        
+        self._attention_hooks = []
+        
+        def hook_fn(module, input, output):
+            # CrossAttention 的输出包含 attention weights
+            # 我们需要在 forward 中保存它们
+            if hasattr(module, '_last_attn_weights'):
+                self._attention_maps.append(module._last_attn_weights)
+        
+        # 遍历 model 的所有 CrossAttention 模块（包括两种类型）
+        count = 0
+        for name, module in self.model.named_modules():
+            if isinstance(module, (CrossAttention, MemoryEfficientCrossAttention)):
+                # 只捕获 cross-attention（有 context_dim 的）
+                if hasattr(module, 'to_k') and hasattr(module, 'to_v'):
+                    # 标记这个模块需要保存 attention weights
+                    module._save_attn_for_vis = True
+                    module._parent_model = self
+                    hook = module.register_forward_hook(hook_fn)
+                    self._attention_hooks.append(hook)
+                    count += 1
+        
+        # print(f"[DEBUG] 注册了 {count} 个 attention hooks")
+
+    def get_bitrate_map(self):
+        """获取最近一次压缩的码率分配图"""
+        if hasattr(self, '_last_bitrate_map') and self._last_bitrate_map is not None:
+            return self._last_bitrate_map
+        return None
+
+
 
     # ---------------- 工具 ----------------
+    def _create_ws_psnr_metric(self):
+        """创建 WS-PSNR 指标（全景图球面投影加权PSNR）"""
+        def ws_psnr_fn(pred, target):
+            # 全景图球面投影加权：赤道权重大，两极权重小
+            H, W = pred.shape[-2:]
+            # 创建纬度权重（cos(latitude)）
+            lat = torch.linspace(-np.pi/2, np.pi/2, H, device=pred.device)
+            weights = torch.cos(lat).view(1, 1, -1, 1)  # [1, 1, H, 1]
+            
+            # 加权 MSE
+            mse = ((pred - target) ** 2 * weights).sum() / weights.sum()
+            # 转换为 PSNR（假设值域 [0, 1]）
+            psnr = 10 * torch.log10(1.0 / (mse + 1e-8))
+            return psnr
+        
+        return ws_psnr_fn
+    
     @staticmethod
     def _to_uint8_image(x: torch.Tensor) -> np.ndarray:
         if x.dim() == 4: x = x[0]
@@ -590,6 +675,16 @@ class RDEIC(LatentDiffusion):
     # ---------------- 公共逻辑 ----------------
     def apply_condition_encoder(self, x):
         c_latent, likelihoods, q_likelihoods, emb_loss, guide_hint = self.preprocess_model(x)
+        
+        # 保存 bitrate map（从 likelihoods 计算）
+        if likelihoods is not None and len(likelihoods) > 0:
+            # likelihoods 是一个列表，通常第一个元素是主要的 likelihood
+            likelihood = likelihoods[0] if isinstance(likelihoods, (list, tuple)) else likelihoods
+            bits_per_element = -torch.log2(likelihood + 1e-10)
+            self._last_bitrate_map = bits_per_element.detach()
+            # print(f"[DEBUG] Bitrate map 从 encoder 保存: shape={self._last_bitrate_map.shape}, "
+            #       f"mean={self._last_bitrate_map.mean():.2f} bits")
+        
         return c_latent, likelihoods, q_likelihoods, emb_loss, guide_hint
 
     @torch.no_grad()
@@ -604,6 +699,10 @@ class RDEIC(LatentDiffusion):
         size = filesize(stream_path)
         num_pixels = max(H * W, 1)
         bpp = float(size) * 8.0 / float(num_pixels)
+        
+        # Bitrate map 在 apply_condition_encoder 中已提取
+        # compress 阶段不需要再提取（这里只有码流，没有 likelihoods）
+        
         return bpp
 
     @torch.no_grad()
@@ -758,7 +857,11 @@ class RDEIC(LatentDiffusion):
         lr = self.learning_rate
         params = []
         params += list(self.control_model.parameters())
-        params += list(self.preprocess_model.parameters())
+        
+        # Stage1: 训练 preprocess_model；Stage2: 冻结（已在 __init__ 中设置 requires_grad=False）
+        if not self.is_refine:
+            params += list(self.preprocess_model.parameters())
+        
         if not self.sd_locked:
             params += list(self.model.diffusion_model.output_blocks.parameters())
             params += list(self.model.diffusion_model.out.parameters())
@@ -816,53 +919,12 @@ class RDEIC(LatentDiffusion):
             return loss, loss_dict
 
         # ================= 第二阶段：参考 ResULIC 的简洁设计 =================
-        # 不再做 latent 扩展，直接在原始尺寸上训练
-        
-        # ============ PFO 多步优化（仅 Stage2 训练时） ============
-        # 如果 train_pfo_iters > 1，则进行多次迭代采样
-        if self.train_pfo_iters > 1 and self.training:
-            # 初始化：从纯噪声开始
-            x_current = torch.randn_like(x_start)
-            
-            # 迭代优化
-            for pfo_iter in range(self.train_pfo_iters):
-                # 采样 t（每次迭代可以不同）
-                t_iter = torch.randint(0, self.used_timesteps, (x_start.shape[0],), device=self.device).long()
-                
-                # 添加噪声（语义残差引导）
-                noise_iter = torch.randn_like(x_start)
-                noise_with_residual = noise_iter + (c_latent - x_start) / self.lamba
-                x_noisy = self.q_sample(x_start=x_start, t=t_iter, noise=noise_with_residual)
-                
-                # 预测
-                model_output = self.apply_model(x_noisy, t_iter, cond)
-                
-                # 更新 x_current（简化版 DDIM step）
-                if self.parameterization == "eps":
-                    x_current = self.predict_start_from_noise(x_noisy, t_iter, model_output)
-                elif self.parameterization == "x0":
-                    x_current = model_output
-                elif self.parameterization == "v":
-                    x_current = self.predict_start_from_z_and_v(x_noisy, t_iter, model_output)
-                
-                # 添加轻微噪声（防止过拟合），除最后一次
-                if pfo_iter < self.train_pfo_iters - 1:
-                    noise_scale = 0.05 * (1 - pfo_iter / self.train_pfo_iters)
-                    x_current = x_current + noise_scale * torch.randn_like(x_current)
-            
-            # 使用最后一次迭代的结果计算损失
-            t = torch.randint(0, self.used_timesteps, (x_start.shape[0],), device=self.device).long()
-            noise = torch.randn_like(x_start)
-            noise_with_residual = noise + (c_latent - x_start) / self.lamba
-            x_noisy = self.q_sample(x_start=x_start, t=t, noise=noise_with_residual)
-            model_output = self.apply_model(x_noisy, t, cond)
-        else:
-            # 单步优化（原有逻辑）
-            noise = default(noise, lambda: torch.randn_like(x_start))
-            # 添加语义残差引导（参考 ResULIC）
-            noise_with_residual = noise + (c_latent - x_start) / self.lamba
-            x_noisy = self.q_sample(x_start=x_start, t=t, noise=noise_with_residual)
-            model_output = self.apply_model(x_noisy, t, cond)
+        # 标准扩散训练（添加语义残差引导）
+        noise = default(noise, lambda: torch.randn_like(x_start))
+        # 添加语义残差引导（参考 ResULIC）
+        noise_with_residual = noise + (c_latent - x_start) / self.lamba
+        x_noisy = self.q_sample(x_start=x_start, t=t, noise=noise_with_residual)
+        model_output = self.apply_model(x_noisy, t, cond)
 
         if self.parameterization == "x0":
             target = x_start
@@ -888,34 +950,50 @@ class RDEIC(LatentDiffusion):
         loss_dict.update({f'{prefix}/l_guide': loss_guide.mean()})
         loss += self.l_guide_weight * loss_guide
 
-        # Step 3: Perceptual Loss（像素域，参考 ResULIC）
+        # Step 3: Perceptual + Reconstruction Loss（像素域，参考 ResULIC）
         # 使用预测的 x0 解码到像素域
         with torch.cuda.amp.autocast(enabled=False):
             rec = self.decode_first_stage(pred_x0.float())
             x_ori = cond['target'].float()
-            # LPIPS perceptual loss
+            
+            # 3a. MSE 重建损失（像素域，参考 ResULIC 的 rec_loss）
+            loss_rec_mse = self.get_loss(rec, x_ori).mean()
+            loss_dict.update({f'{prefix}/l_rec_mse': loss_rec_mse})
+            loss += 0.5 * loss_rec_mse  # 添加像素域 MSE
+            
+            # 3b. LPIPS 感知损失（参考 ResULIC）
             loss_perceptual = self.perceptual_loss(rec, x_ori)
-        
-        loss_dict.update({f'{prefix}/l_perceptual': loss_perceptual.mean()})
-        loss += loss_perceptual.mean()
+            loss_dict.update({f'{prefix}/l_perceptual': loss_perceptual.mean()})
+            loss += loss_perceptual.mean()  # LPIPS 已内置权重
 
-        # Step 4: BPP Loss（Stage1 已决定码率，权重降低）
-        # 参考 ResULIC：Stage2 主要优化重建质量，bpp 权重可以很小
+        # Step 4: BPP Loss（⚠️ 使用完整权重，参考 ResULIC）
+        # ResULIC 在 Stage2 仍使用完整 BPP 权重，防止 encoder 崩溃
         loss_bpp = cond['bpp']
         guide_bpp = cond['q_bpp']
         loss_dict.update({f'{prefix}/l_bpp': loss_bpp.mean()})
         loss_dict.update({f'{prefix}/q_bpp': guide_bpp.mean()})
-        # 降低 bpp 权重（原来的 1/10），因为 Stage1 已经决定码率
-        loss += (self.l_bpp_weight * 0.1) * loss_bpp
+        # ✅ 恢复完整权重（不再降权到 0.1）
+        loss += self.l_bpp_weight * loss_bpp
 
         loss_emb = cond['emb_loss']
         loss_dict.update({f'{prefix}/l_emb': loss_emb.mean()})
-        loss += (self.l_bpp_weight * 0.1) * loss_emb
+        loss += self.l_bpp_weight * loss_emb
 
         loss_dict.update({f'{prefix}/loss': loss})
         return loss, loss_dict
 
     def training_step(self, batch, batch_idx):
+        # ✅ [3/3] 验证训练开始使用语义信息
+        if not hasattr(self, '_first_step_verified'):
+            self._first_step_verified = True
+            if 'txt' in batch:
+                print(f"\n{'='*70}")
+                print(f"✅ [3/3] 训练开始使用语义信息！")
+                print(f"   - Batch Index: {batch_idx}")
+                txt_sample = batch['txt'][0] if isinstance(batch['txt'], (list, tuple)) else str(batch['txt'])
+                print(f"   - 使用的 Prompt: {str(txt_sample)[:100]}...")
+                print(f"{'='*70}\n")
+        
         dm = getattr(self.trainer, "datamodule", None)
         bsz = getattr(dm, "train_batch_size", None)
         if bsz is None:
@@ -1042,7 +1120,7 @@ class RDEIC(LatentDiffusion):
         n = B if max_per_batch < 0 else min(B, max_per_batch)
         save_dir = os.path.join(self.logger.save_dir, "validation", f"epoch{self.current_epoch:04d}")
         os.makedirs(save_dir, exist_ok=True)
-        bpp_vals = []; psnr_vals, msssim_vals, lpips_vals, fid_vals = [], [], [], []
+        bpp_vals = []; psnr_vals, wspsnr_vals, msssim_vals, lpips_vals, fid_vals = [], [], [], [], []
         with torch.inference_mode(), torch.cuda.amp.autocast(enabled=True):
             for i in range(n):
                 one = {}
@@ -1073,6 +1151,7 @@ class RDEIC(LatentDiffusion):
                 if do_metrics:
                     x = log["samples"].float(); y = log["target"].float(); x, y = self._align_pair(x, y)
                     if "psnr" in self.metric_funcs:    psnr_vals.append(float(self.metric_funcs["psnr"](x, y)))
+                    if "ws_psnr" in self.metric_funcs: wspsnr_vals.append(float(self.metric_funcs["ws_psnr"](x, y)))
                     if "ms_ssim" in self.metric_funcs: msssim_vals.append(float(self.metric_funcs["ms_ssim"](x, y)))
                     if "lpips" in self.metric_funcs:   lpips_vals.append(float(self.metric_funcs["lpips"](x, y)))
                     if "fid" in self.metric_funcs:     fid_vals.append(float(self.metric_funcs["fid"](x, y)))
@@ -1080,6 +1159,7 @@ class RDEIC(LatentDiffusion):
         out = [sum(bpp_vals) / max(len(bpp_vals), 1)]
         if do_metrics:
             if psnr_vals:   out.append(sum(psnr_vals) / len(psnr_vals))
+            if wspsnr_vals: out.append(sum(wspsnr_vals) / len(wspsnr_vals))
             if msssim_vals: out.append(sum(msssim_vals) / len(msssim_vals))
             if lpips_vals:  out.append(sum(lpips_vals) / len(lpips_vals))
             if fid_vals:    out.append(sum(fid_vals) / len(fid_vals))
@@ -1108,7 +1188,7 @@ class RDEIC(LatentDiffusion):
         usage = self.preprocess_model.quantize.get_usage()
         self.log("usage", usage, prog_bar=True, logger=True, on_step=False, on_epoch=True, batch_size=1)
 
-        names = ["bpp"]; metrics_order = ["psnr", "ms_ssim", "lpips", "fid"]
+        names = ["bpp"]; metrics_order = ["psnr", "ws_psnr", "ms_ssim", "lpips", "fid"]
         if getattr(self, "calculate_metrics", None):
             names += [m for m in metrics_order if m in self.calculate_metrics]
         names = names[:len(avg_out)]

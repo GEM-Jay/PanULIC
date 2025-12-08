@@ -6,27 +6,43 @@ data:
   target: dataset.data_module.DataModule
   params:
     train_config:
-      target: dataset.lic_dataset.LICDataset
-      params:
-        img_dir_path: ./dataset/train
-        txt_dir_path: ./dataset/train_prompt
-        target_w: 1024
-        max_pics: -1
-    train_loader_config:
-      batch_size: 2
-      num_workers: 8
-      shuffle: true
+      dataset:
+        target: dataset.licdataset.LICDataset
+        params:
+          file_list: ./datalists/train.list
+          out_size: 512
+          crop_type: "none"
+          use_hflip: false
+          use_rot: false
+          resize_cfg:
+            enabled: true
+            target_w: 1536
+          prompt_json: null  # Stage1 不需要 prompt
+          use_panorama_shift: false
+          enable_semantic: false  # 禁用语义
+      data_loader:
+        batch_size: 16
+        num_workers: 8
+        shuffle: true
     val_config:
-      target: dataset.lic_dataset.LICDataset
-      params:
-        img_dir_path: ./dataset/val
-        txt_dir_path: ./dataset/val_prompt
-        target_w: 1024
-        max_pics: -1
-    val_loader_config:
-      batch_size: 1
-      num_workers: 2
-      shuffle: false
+      dataset:
+        target: dataset.licdataset.LICDataset
+        params:
+          file_list: ./datalists/valid.list
+          out_size: 512
+          crop_type: "none"
+          use_hflip: false
+          use_rot: false
+          resize_cfg:
+            enabled: true
+            target_w: 1536
+          prompt_json: null  # Stage1 不需要 prompt
+          use_panorama_shift: false
+          enable_semantic: false  # 禁用语义
+      data_loader:
+        batch_size: 16
+        num_workers: 2
+        shuffle: false
 
 model:
   config: ./configs/model/rdeic.yaml
@@ -40,18 +56,34 @@ model:
     vae_blend_enabled: false
     train_blend_net: false
     extend_k_pix: 0
+    
+    # ===== eps 模式训练配置（ResULIC对齐）=====
+    parameterization: "eps"  # 预测噪声（与ResULIC一致）
+    learning_rate: 1e-4      # ResULIC 对齐的学习率
+    use_ema: true            # 启用 EMA 提升稳定性
+    
+    # 学习率 warmup 配置（避免初期震荡）
+    scheduler_config:
+      target: ldm.lr_scheduler.LambdaLinearScheduler
+      params:
+        warm_up_steps: 1000  # 前1000步线性warmup
+        cycle_lengths: [100000]
+        f_start: [0.1]       # 从0.1倍学习率开始
+        f_max: [1.0]         # 上升到1.0倍
+        f_min: [1.0]         # 保持1.0倍
 
 lightning:
   seed: 231
   trainer:
     accelerator: gpu
-    devices: [0]
-    precision: 32
-    default_root_dir: ./logs/stage1_bpp4
+    devices: [4]
+    precision: 16
+    default_root_dir: ./logs/stage1_bpp4_eps
     max_epochs: 100
     check_val_every_n_epoch: 4
     log_every_n_steps: 200
     accumulate_grad_batches: 1
+    gradient_clip_val: 1.0  # 梯度裁剪防止爆炸
   callbacks:
     - target: model.callbacks.ModelCheckpoint
       params:

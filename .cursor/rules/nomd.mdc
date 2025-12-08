@@ -1,0 +1,7 @@
+---
+alwaysApply: true
+---
+Do not generate .md documents
+Do not generate any instruction documents
+Do not generate unit tests
+answer me in chinese

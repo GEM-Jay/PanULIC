@@ -27,6 +27,7 @@ print(f"find {len(valid_files)} images in {args.valid_folder}")
 
 os.makedirs(args.save_folder, exist_ok=True)
 
+train_files = sorted(train_files)
 with open(os.path.join(args.save_folder, "train.list"), "w") as fp:
     for file_path in train_files:
         fp.write(f"{file_path}\n")

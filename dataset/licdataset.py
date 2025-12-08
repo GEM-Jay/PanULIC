@@ -27,6 +27,7 @@ class LICDataset(data.Dataset):
             resize_cfg: dict = None,
             prompt_json: str = None,  # 全景图描述性 prompt JSON 文件
             use_panorama_shift: bool = False,  # 全景图数据增强：随机水平循环移位
+            enable_semantic: bool = True,  # 控制是否启用语义
     ) -> "LICDataset":
         super(LICDataset, self).__init__()
         self.file_list = file_list
@@ -45,9 +46,31 @@ class LICDataset(data.Dataset):
             assert target_w % 64 == 0, "resize_cfg.target_w 必须是 64 的倍数"
             self.resize = ResizeToWidth64x(target_w)
 
-        # 全景图描述数据库
-        self.prompt_db = PanoPromptDB(prompt_json) if prompt_json is not None else None
+        # 全景图描述数据库 - 只有在 enable_semantic=True 时才加载
+        self.prompt_db = None
+        if enable_semantic and prompt_json is not None:
+            self.prompt_db = PanoPromptDB(prompt_json)
 
+        
+        # 打印 prompt 加载信息
+        print(f"\n{'='*70}")
+        if enable_semantic:
+            if self.prompt_db is not None:
+                try:
+                    prompt_count = len(self.prompt_db.db) if hasattr(self.prompt_db, 'db') else 'N/A'
+                except:
+                    prompt_count = 'N/A'
+                print(f"✅ [1/3] Dataset 语义模块已启用！")
+                print(f"   - Prompt 文件: {prompt_json}")
+                print(f"   - Prompt 数量: {prompt_count}")
+            else:
+                print(f"⚠️  [1/3] Dataset 语义模块配置为启用，但未提供 prompt 文件")
+                print(f"   - enable_semantic: True")
+                print(f"   - prompt_json: {prompt_json}")
+        else:
+            print(f"❌ [1/3] Dataset 语义模块已禁用")
+            print(f"   - 原因: enable_semantic=False")
+        print(f"{'='*70}\n")
     def __getitem__(self, index: int) -> Dict[str, Union[np.ndarray, str]]:
         # load gt image
         # Shape: (h, w, c); channel order: BGR; image range: [0, 1], float32.
@@ -95,16 +118,20 @@ class LICDataset(data.Dataset):
         # [-1, 1]
         target = (img_gt * 2 - 1).astype(np.float32)
 
-        # 全景图描述 prompt（若无 JSON，则为空字符串）
-        pano_prompt = ""
+        # 构造返回字典
+        result = {
+            "jpg": target,
+            "file_path": gt_path,
+        }
+
+        # 添加 txt 字段（Stage1 使用空字符串，Stage2 使用实际 prompt）
         if self.prompt_db is not None:
             pano_prompt = self.prompt_db.get_full_prompt(gt_path)
+            result["txt"] = pano_prompt
+        else:
+            result["txt"] = ""  # Stage1 使用空 prompt，模型会使用无条件编码
 
-        return dict(
-            jpg=target,
-            txt=pano_prompt,  # 直接使用描述性 prompt 作为 text 条件
-            file_path=gt_path,  # 保存文件路径，用于输出文件名
-        )
+        return result
 
     def __len__(self) -> int:
         return len(self.paths)

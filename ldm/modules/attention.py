@@ -197,6 +197,12 @@ class CrossAttention(nn.Module):
 
         # attention, what we cannot get enough of
         sim = sim.softmax(dim=-1)
+        
+        # 保存 attention weights 用于可视化
+        if hasattr(self, '_save_attn_for_vis') and self._save_attn_for_vis:
+            # 保存格式: (b*h, n, m) -> (b, h, n, m)
+            attn_weights = rearrange(sim, '(b h) n m -> b h n m', h=h)
+            self._last_attn_weights = attn_weights
 
         out = einsum('b i j, b j d -> b i d', sim, v)
         out = rearrange(out, '(b h) n d -> b n (h d)', h=h)
@@ -229,26 +235,48 @@ class MemoryEfficientCrossAttention(nn.Module):
         v = self.to_v(context)
 
         b, _, _ = q.shape
-        q, k, v = map(
-            lambda t: t.unsqueeze(3)
-            .reshape(b, t.shape[1], self.heads, self.dim_head)
-            .permute(0, 2, 1, 3)
-            .reshape(b * self.heads, t.shape[1], self.dim_head)
-            .contiguous(),
-            (q, k, v),
-        )
+        
+        # 如果需要保存 attention weights（用于可视化），使用标准计算
+        if hasattr(self, '_save_attn_for_vis') and self._save_attn_for_vis:
+            # 标准 attention 计算（会生成 attention weights）
+            q_std = q.reshape(b, q.shape[1], self.heads, self.dim_head).permute(0, 2, 1, 3)
+            k_std = k.reshape(b, k.shape[1], self.heads, self.dim_head).permute(0, 2, 1, 3)
+            v_std = v.reshape(b, v.shape[1], self.heads, self.dim_head).permute(0, 2, 1, 3)
+            
+            # 计算 attention weights
+            scale = self.dim_head ** -0.5
+            attn_weights = torch.einsum('bhid,bhjd->bhij', q_std, k_std) * scale
+            attn_weights = attn_weights.softmax(dim=-1)
+            
+            # 保存 attention weights
+            self._last_attn_weights = attn_weights.detach().cpu()
+            
+            # 计算输出
+            out_std = torch.einsum('bhij,bhjd->bhid', attn_weights, v_std)
+            out = out_std.permute(0, 2, 1, 3).reshape(b, -1, self.heads * self.dim_head)
+        else:
+            # 使用高效的 xformers 实现（不保存 attention weights）
+            q, k, v = map(
+                lambda t: t.unsqueeze(3)
+                .reshape(b, t.shape[1], self.heads, self.dim_head)
+                .permute(0, 2, 1, 3)
+                .reshape(b * self.heads, t.shape[1], self.dim_head)
+                .contiguous(),
+                (q, k, v),
+            )
 
-        # actually compute the attention, what we cannot get enough of
-        out = xformers_state.xformers.ops.memory_efficient_attention(q, k, v, attn_bias=None, op=self.attention_op)
+            # actually compute the attention, what we cannot get enough of
+            out = xformers_state.xformers.ops.memory_efficient_attention(q, k, v, attn_bias=None, op=self.attention_op)
 
-        if exists(mask):
-            raise NotImplementedError
-        out = (
-            out.unsqueeze(0)
-            .reshape(b, self.heads, out.shape[1], self.dim_head)
-            .permute(0, 2, 1, 3)
-            .reshape(b, out.shape[1], self.heads * self.dim_head)
-        )
+            if exists(mask):
+                raise NotImplementedError
+            out = (
+                out.unsqueeze(0)
+                .reshape(b, self.heads, out.shape[1], self.dim_head)
+                .permute(0, 2, 1, 3)
+                .reshape(b, out.shape[1], self.heads * self.dim_head)
+            )
+        
         return self.to_out(out)
 
 

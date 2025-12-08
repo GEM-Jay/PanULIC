@@ -794,6 +794,17 @@ class LatentDiffusion(DDPM):
             if cond_key != self.first_stage_key:
                 if cond_key in ['caption', 'coordinates_bbox', "txt"]:
                     xc = batch[cond_key]
+                    # ✅ [2/3] 验证语义编码器加载
+                    if not hasattr(self, '_prompt_verified'):
+                        self._prompt_verified = True
+                        print(f"\n{'='*70}")
+                        print(f"✅ [2/3] Model 语义编码器已加载！")
+                        print(f"   - Text Key: {cond_key}")
+                        print(f"   - Batch 包含 {len(xc)} 条 prompts")
+                        if isinstance(xc, (list, tuple)) and len(xc) > 0:
+                            sample_prompt = str(xc[0])[:100]
+                            print(f"   - 示例 Prompt: {sample_prompt}...")
+                        print(f"{'='*70}\n")
                 elif cond_key in ['class_label', 'cls']:
                     xc = batch
                 else:

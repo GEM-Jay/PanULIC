@@ -30,17 +30,17 @@ params:
   used_timesteps: 500  # 加噪目标（可选：低码率600，高码率300）
 
   # 权重
-  learning_rate: 2e-5
+  learning_rate: 1e-4  # 从 2e-5 提升到 1e-4（ResULIC对齐）
   l_guide_weight: 1.0
   l_bpp_weight: 12  # Stage1: 4/12决定码率；Stage2: 代码中自动×0.1
+  
+  # 预测模式：eps=预测噪声（ResULIC验证配置）
+  parameterization: "eps"  # 使用eps模式（与ResULIC一致）
 
   # 已移除功能（保留参数用于兼容）
   vae_blend_enabled: False
   train_blend_net: False
   extend_k_pix: 0
-  
-  # PFO 多步优化（仅 Stage2 训练时生效）
-  train_pfo_iters: 1  # 1=不迭代，3-5=多步优化（建议Stage2高质量训练时使用3）
 
   control_stage_config:
     target: model.rdeic.NoiseEstimator
@@ -125,6 +125,11 @@ params:
   calculate_metrics:
     psnr: # metric name, can be arbitrary
       type: psnr
+      crop_border: 0
+      test_y_channel: false
+    
+    ws_psnr:  # 全景图加权PSNR（球面投影加权）
+      type: ws_psnr
       crop_border: 0
       test_y_channel: false
 
